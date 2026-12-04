@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <optional>
 #include "DFlashDraft.hpp"
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
@@ -43,9 +45,12 @@ std::vector<ops::Projection> contextKvRows(const metal::MetalBackend &backend,
 }
 
 
+// Each range is sorted independently. The English/code prefix can be projected on its own.
 constexpr uint32_t mappedIds[] = {
 #include "vocab.inc"
 };
+constexpr uint32_t englishCount = 40525;
+constexpr uint32_t englishPadded = (englishCount + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
 constexpr uint32_t idCount = std::size(mappedIds);
 constexpr uint32_t padded = (idCount + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
 ops::Projection gatherHead(metal::MetalBackend &backend, const ops::Projection &head) {
@@ -88,7 +93,10 @@ ops::Projection gatherHead(metal::MetalBackend &backend, const ops::Projection &
 // head itself for the whole vocabulary.
 ops::Projection subsetRows(metal::MetalBackend &backend, const ops::Projection &head,
                            ops::DraftVocabulary subset) {
-  if (subset.leading == 98304) return gatherHead(backend,head);
+  if (subset.leading == 98304) {
+    std::fprintf(stderr, "Compact draft head: %u rows\n", idCount);
+    return gatherHead(backend, head);
+  }
   if (subset == ops::DraftVocabulary{}) return head;
   const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
   return head.rows(backend, {rows[0], rows[1]});
@@ -197,13 +205,31 @@ ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
   if (tokens.size() != anchors.size())
     throw std::invalid_argument("a draft step's lanes each have tokens and an anchor");
   if (subset.leading == 98304) {
-    const auto held = [](uint32_t token) { return std::binary_search(std::begin(mappedIds),std::end(mappedIds),token); };
-    for (size_t i=0; i<anchors.size(); ++i) {
-      const auto recent = tokens[i].last(std::min<size_t>(tokens[i].size(),16));
-      if (std::count_if(recent.begin(),recent.end(),[&](auto t){return !held(t);}) + int(!held(anchors[i])) >= 3)
-        return {};
+    const auto *first = std::begin(mappedIds);
+    const auto *split = first + englishCount;
+    const auto *end = std::end(mappedIds);
+    const auto english = [&](uint32_t token) { return std::binary_search(first, split, token); };
+    const auto bilingual = [&](uint32_t token) { return english(token) || std::binary_search(split, end, token); };
+    const auto covered = [&](const auto &contains) {
+      for (size_t lane = 0; lane < anchors.size(); ++lane) {
+        const auto recent = tokens[lane].last(std::min<size_t>(tokens[lane].size(), 16));
+        unsigned misses = !contains(anchors[lane]);
+        for (uint32_t token : recent) {
+          if (!contains(token) && ++misses >= 3) return false;
+        }
+      }
+      return true;
+    };
+    const auto result = covered(english) ? ops::DraftVocabulary{englishCount, subset.trailing}
+                        : covered(bilingual) ? subset
+                                             : ops::DraftVocabulary{};
+    static thread_local unsigned seen = 0;
+    const unsigned bit = result.leading == englishCount ? 1 : result.leading == 98304 ? 2 : 4;
+    if (!(seen & bit)) {
+      seen |= bit;
+      std::fprintf(stderr, "Active draft vocabulary: %u rows\n", bit == 1 ? englishCount : bit == 2 ? idCount : 248320U);
     }
-    return subset;
+    return result;
   }
   const auto holds = [&](uint32_t token) { return subset.holds(token); };
   for (size_t lane = 0; lane < anchors.size(); ++lane) {
@@ -226,7 +252,7 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
-  if (vocabulary == subset_) return subsetHead_;
+  if (vocabulary == subset_ || vocabulary.leading == englishCount) return subsetHead_;
   if (vocabulary == ops::DraftVocabulary{}) return head_;
   throw std::invalid_argument("a draft proposes from the whole vocabulary or its subset");
 }
@@ -235,13 +261,13 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                                const DFlashDraftStep &step) const {
   auto vocabulary = step.vocabulary;
   metal::MetalBuffer map;
-  if (vocabulary.leading == 98304) {
+  if (vocabulary.leading == 98304 || vocabulary.leading == englishCount) {
     const auto &p0 = subsetHead_.blocks().segments.at(0).plane0;
     map = backend_.view(p0,p0.sizeBytes()-sizeof(mappedIds),sizeof(mappedIds));
-    vocabulary = {idCount, head_.outputSize};
+    vocabulary = {vocabulary.leading == englishCount ? englishCount : idCount, head_.outputSize};
   }
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook,map}, vocabulary,
-                head(step.vocabulary).outputSize, step.lanes,
+                (step.vocabulary.leading == englishCount ? englishPadded : head(step.vocabulary).outputSize), step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
 
@@ -408,7 +434,10 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // DecodeArena::linearScratchSize): only the draft's own projections keep
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
-  const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  std::optional<ops::Projection> prefix;
+  if (step.vocabulary.leading == englishCount)
+    prefix.emplace(subsetHead_.rows(backend_, {{0, englishPadded}}));
+  const ops::Projection &vocabularyProjection = prefix ? *prefix : head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
       graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,

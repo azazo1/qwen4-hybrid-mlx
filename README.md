@@ -44,6 +44,10 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 服务从合并权重加载视觉编码器，DFlash2 负责投机解码。默认上下文为 40K，Metal 内存预算由 Splash 自动计算，每张图按比例缩放至最多 1,048,576 像素。已有完整合并权重的机器可以直接复用，在运行启动脚本前设置 `QWEN4_MODEL=/合并权重的绝对路径` 并导出该变量。设置 `PORT` 可更换默认端口 8000。
 
+默认 Engram 热行缓存为 2 GiB。DFlash2 优先使用 40,525 行的英文和代码草稿词表。最近 16 个 token 加上当前 token 中，有至少 3 个超出覆盖范围时，尝试带常用中文的 56,505 行词表，仍然覆盖不足时使用完整词表。两档精简词表共用输出投影，主模型用完整词表验证候选。
+
+在 48 GiB M5 Pro 上回放 4 种 DSH 请求，每种使用 2 个种子，每次生成 512 token。与原版相比，8 次请求的合并 decode 从 77.7 提高到 82.7 tok/s，中位数从 73.3 提高到 85.0 tok/s，最慢一次从 67.5 提高到 68.8 tok/s。
+
 服务启动后，在另一个终端运行 `curl -fsS http://127.0.0.1:8000/v1/models`。模型 `local/Qwen4-35B-A3B-Hybrid-MLX` 应返回 `"vision": true`，且 `input_modalities` 包含 `"text"` 和 `"image"`。
 
 ### 在 Pi CLI 中读图

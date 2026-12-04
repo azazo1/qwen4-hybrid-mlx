@@ -28,5 +28,5 @@ PY
 exec python -m server.server "$bundle" --model local/Qwen4-35B-A3B-Hybrid-MLX \
   --host 127.0.0.1 --port "${PORT:-8000}" --binary "$binary" \
   --max-memory "${SPLASH_MEMORY:-auto}" --max-context "${SPLASH_CONTEXT:-40K}" --max-image-pixels 1048576 \
-  --expert-memory off --idle-release off --ple-memory 96M --max-concurrent-requests 1 \
+  --expert-memory off --idle-release off --ple-memory 2G --max-concurrent-requests 1 \
   --verify-rows auto --no-webui --disable-ane --max-cache-disk 0 --max-cache-disk-writes 0
