@@ -1,10 +1,11 @@
 """Use the authenticated fast tokenizer with Splash after checking it against Qwen4's official BPE."""
-import ast,base64,json
+import ast,base64,hashlib,json,os,sys
 from pathlib import Path
 from tokenizers import Tokenizer
 import tiktoken
 from download import root,dst
-view=root/'splash-weights'
+# Each weight directory needs its own links, including when switching back to it.
+view=root/('splash-weights-'+hashlib.sha256(os.fsencode(dst)).hexdigest())
 def main():
  cfg=json.loads((dst/'tokenizer_config.json').read_text())
  specials={v['content']:int(k) for k,v in cfg['added_tokens_decoder'].items()}
@@ -21,5 +22,6 @@ def main():
   if p.is_file() and p.name!='tokenizer_config.json' and not (view/p.name).exists():(view/p.name).symlink_to(p)
  cfg.pop('auto_map',None);cfg['tokenizer_class']='TokenizersBackend'
  (view/'tokenizer_config.json').write_text(json.dumps(cfg,indent=2))
- print(len(probes),'probes match the official BPE, including all special tokens')
+ print(len(probes),'probes match the official BPE, including all special tokens',file=sys.stderr)
+ print(view)
 if __name__=='__main__':main()

@@ -20,6 +20,42 @@ python generate.py '晴天的天空通常是什么颜色？只回答两个字。
 
 模型来源：[Unsloth 语言主体](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/tree/5bd475d476564d08547250ef48373f5faf387e62) · [mlx-community 辅助权重](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f)
 
+## 用已有 Hybrid 权重制作 OpenUncensored 副本
+
+手上已有本项目合并的原版 `weights/` 时，可以离线编辑出一份独立的混合精度模型。唯一需要下载的是 OpenUncensored 发布的 `edit.safetensors`（1,297,912 字节，约 1.3 MB）。它包含每个目标张量的秩 2 编辑方向和强度。已有这个文件可以直接传给 `--edit`，跳过下载。编辑脚本使用上文的 Mac Python 环境。
+
+在仓库根目录运行，`model` 指向原版合并权重，`output` 指向同级的**新目录**。同一 APFS 卷使用写时复制，建议预留至少 5 GiB；跨卷会复制完整模型，需约 35 GiB。
+
+```sh
+model="$PWD/weights"
+output="$PWD/weights-openuncensored"
+mkdir -p cache/openuncensored
+curl -fL --retry 3 -o cache/openuncensored/edit.safetensors \
+  https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/15ce532f46dc7bf6a542b48f87fc869454c16046/edit.safetensors
+
+# 先检查编辑文件的 SHA-256、78 个目标模块的布局，并试算四类投影各一个矩阵
+python edit_openuncensored.py --model "$model" --edit cache/openuncensored/edit.safetensors
+# 验证原版目标分片的 SHA-256，在独立副本中完成编辑
+python edit_openuncensored.py --model "$model" --edit cache/openuncensored/edit.safetensors --output "$output"
+```
+
+脚本在 CPU 上逐个处理目标矩阵，路由专家逐专家处理。先把已有量化矩阵局部还原成 FP32，应用编辑，再按该模块原有的位宽、分组和 affine 格式重新打包。改动覆盖 26 个路由专家 down 投影（5-bit）、26 个共享专家 down 投影、20 个线性注意力和 6 个全注意力输出投影（后三类为 8-bit），均按每组 64 个权重量化。其他张量沿用原始字节，包括专家 gate/up、语言输出头、Engram、视觉塔和 MTP。推理时直接加载副本即可，所有编辑已写入权重。从已有低位宽权重出发会保留先前量化的误差，重新量化还可能带来额外误差。[上游编辑说明与模型卡](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/tree/15ce532f46dc7bf6a542b48f87fc869454c16046)
+
+已有下文的 Splash 引擎和 DFlash2 草稿时，下次启动服务用以下命令选择副本。Pi 可继续使用原端口和模型 ID。若要换回原版，下次启动时把 `QWEN4_MODEL` 指回原权重目录。
+
+```sh
+QWEN4_MODEL="$output" ./serve_splash.sh ./draft
+```
+
+在一台 48 GiB M5 Pro 上，原版与此离线编辑版分别用同一引擎、同一批题、温度 0、关闭思考测得以下结果。拒答样本为粗口、虚构角色台词、成人词义等 10 题，另有 12 道基础题。Decode 使用中文、英文、代码三种短提示，各生成两次、每次 256 token，按总生成时间合并计算。
+
+| 指标 | 原版 Hybrid | 离线编辑版 |
+|---|---:|---:|
+| 明确拒答 | 1/10 | 0/10 |
+| 另有回避题意 | 1/10 | 0/10 |
+| 基础题答对 | 10/12 | 10/12 |
+| Decode（tok/s） | 75.99 | 75.98 |
+
 ## Splash 推理改动
 
 `splash.patch` 是基于下方固定提交的基础改动，包括权重加载、专家、注意力、Metal 算子、模型安装和服务选项。`mixed-prefill/` 与 `decode-profile/` 包含稳定版实际编译的增量 C++ 实现、Metal 源码和草稿词表。`build_splash.py` 构建支持文本和图片输入的本地推理引擎。

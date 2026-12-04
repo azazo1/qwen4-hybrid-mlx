@@ -5,10 +5,10 @@ draft=${1:?"supply the local RadixArk DFlash2 directory"}
 draft=$(cd "$draft" && pwd)
 export SPLASH_DATA_DIR=${SPLASH_DATA_DIR:-"$root/splash-data"}
 export SPLASH_QWEN4_SHADER_DIR="$root/decode-profile/strata-mapped/shaders"
-python "$root/tokenizer_view.py"
+view=$(python "$root/tokenizer_view.py")
 cd "$root/splash-subset"
 binary="$PWD/build/splash-strata-served-qsa"
-bundle=$(python - "$root/cache/splash-weights" "$draft" "$binary" <<'PY'
+bundle=$(python - "$view" "$draft" "$binary" <<'PY'
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
